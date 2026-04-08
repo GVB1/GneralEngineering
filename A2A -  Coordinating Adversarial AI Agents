@@ -1,0 +1,524 @@
+# Architecture: Coordinating Adversarial AI Agents via A2A
+
+A multi-agent system where independent AI agents with opposing objectives
+collaborate through a structured protocol to produce balanced, auditable outcomes.
+
+Built on the [Agent-to-Agent (A2A) protocol](https://google.github.io/A2A/) —
+an open standard for inter-agent communication over HTTP.
+
+---
+
+## 1. System Overview
+
+```
+                          ┌─────────────────────────────────┐
+                          │        Orchestrator             │
+                          │      (A2A Client layer)         │
+                          │                                 │
+                          │  Sequences the adversarial      │
+                          │  process:                       │
+                          │  1. Side A presents             │
+                          │  2. Side B responds             │
+                          │  3. Cross-examination           │
+                          │  4. Adjudicator decides         │
+                          └──┬──────┬──────┬──────┬────────┘
+                             │      │      │      │
+                        HTTP │ HTTP │ HTTP │ HTTP │
+                             │      │      │      │
+                    :8001    │:8002 │:8003 │:8004 │
+                  ┌──────────▼┐ ┌──▼──────┐ ┌──▼──────┐ ┌──▼──────┐
+                  │  Side A   │ │ Side B  │ │Adjudi-  │ │Witness  │
+                  │  Agent    │ │  Agent  │ │ cator   │ │  Agent  │
+                  └─────┬─────┘ └────┬────┘ └────┬────┘ └────┬────┘
+                        │            │           │           │
+                        └────────────┴─────┬─────┴───────────┘
+                                           │
+                                     ┌─────▼──────┐
+                                     │  AWS       │
+                                     │  Bedrock   │
+                                     │  (Claude)  │
+                                     └────────────┘
+```
+
+Each agent is an independent HTTP server. They share no memory, no state,
+and no direct connections to each other. All coordination flows through
+the orchestrator via the A2A protocol.
+
+---
+
+## 2. Core Concepts
+
+### 2.1 The Adversarial Pattern
+
+Traditional single-agent systems have a fundamental weakness: one model
+optimizing one objective can't reliably challenge its own reasoning.
+
+The adversarial pattern solves this by assigning **opposing objectives**
+to separate agents:
+
+| Role         | Objective                          | Constraint                          |
+|--------------|------------------------------------|-------------------------------------|
+| Side A       | Argue for position A               | Facts on record only                |
+| Side B       | Argue for position B               | Facts on record only                |
+| Adjudicator  | Impartial evaluation of both sides | Cannot favor either side            |
+| Witness      | Provide testimony from the record  | Cannot speculate beyond the record  |
+
+Each agent has a different system prompt that enforces its role. Because
+they run as separate processes with separate LLM calls, there is no
+"context bleed" between roles.
+
+### 2.2 Why Separate Processes?
+
+- **Auditability** — each agent's input/output is a discrete HTTP request/response
+- **Role isolation** — the Adjudicator literally cannot see Side A's system prompt
+- **Independent deployment** — swap one agent's model without touching others
+- **Scalability** — agents can run on different machines, models, or providers
+- **Testability** — each agent can be tested in isolation via its HTTP API
+
+---
+
+## 3. The A2A Protocol Layer
+
+### 3.1 Agent Card (Discovery)
+
+Every agent serves a capability document at `GET /.well-known/agent.json`:
+
+```json
+{
+  "name": "Side A Agent",
+  "description": "Argues for position A based on documented evidence.",
+  "url": "http://localhost:8001",
+  "version": "1.0.0",
+  "capabilities": {
+    "streaming": true,
+    "pushNotifications": false,
+    "stateTransitionHistory": false
+  },
+  "skills": [
+    {
+      "id": "analyze_case",
+      "name": "Analyze Case",
+      "description": "Present argument for position A",
+      "inputModes": ["text", "data"],
+      "outputModes": ["text", "data"]
+    }
+  ]
+}
+```
+
+This is how the orchestrator (or any A2A client) discovers what an agent
+can do before sending it work. In a larger system, a registry could
+aggregate Agent Cards from dozens of agents.
+
+**Key fields:**
+
+| Field          | Purpose                                                        |
+|----------------|----------------------------------------------------------------|
+| `name`         | Human-readable identifier                                      |
+| `url`          | Base URL for all A2A endpoints                                 |
+| `capabilities` | What the agent supports (streaming, push notifications, etc.)  |
+| `skills`       | What tasks the agent can perform, with input/output modes      |
+| `authentication` | Auth requirements (optional — omitted for local agents)      |
+
+### 3.2 Task Lifecycle
+
+A Task is the unit of work in A2A. It follows this state machine:
+
+```
+  submitted → working → completed
+                     ↘ failed
+                     ↘ input-required (agent needs clarification)
+                     ↘ canceled
+```
+
+The orchestrator creates a Task by POSTing a Message to an agent.
+The agent processes it and returns the Task with status=completed
+and one or more Artifacts containing the result.
+
+### 3.3 Messages and Parts
+
+Messages carry structured content via typed Parts:
+
+```
+Message
+  ├── TextPart    → natural language instruction ("Present your opening argument")
+  ├── DataPart    → structured JSON (the case record, prior arguments)
+  └── FilePart    → binary content (documents, images — by URI or base64)
+```
+
+This separation is critical: the orchestrator passes case data as a
+DataPart (structured, typed, auditable) rather than embedding it in a
+prompt string. Agents receive facts as data, not as text they might
+misinterpret.
+
+### 3.4 Artifacts
+
+An Artifact is the agent's output, also composed of Parts:
+
+```
+Artifact
+  ├── TextPart    → the argument/verdict in natural language
+  └── DataPart    → structured output (strength ratings, evidence citations, etc.)
+```
+
+### 3.5 Endpoints
+
+Every agent exposes the same five endpoints:
+
+| Method | Path                       | Purpose                              |
+|--------|----------------------------|--------------------------------------|
+| GET    | `/.well-known/agent.json`  | Agent Card — capability discovery     |
+| POST   | `/tasks/send`              | Submit task, block until complete     |
+| POST   | `/tasks/sendSubscribe`     | Submit task, receive SSE stream       |
+| GET    | `/tasks/{task_id}`         | Retrieve a completed task by ID       |
+| GET    | `/health`                  | Health check                          |
+
+### 3.6 Streaming (SSE)
+
+The `/tasks/sendSubscribe` endpoint returns a Server-Sent Events stream.
+Two event types flow over the stream:
+
+- **TaskStatusUpdateEvent** — state transitions (submitted → working → completed)
+- **TaskArtifactUpdateEvent** — output chunks as they become available
+
+The final event carries `final: true`, signaling the stream is complete.
+
+---
+
+## 4. Component Architecture
+
+### 4.1 BaseAgent
+
+Abstract base class that every agent extends. Handles all the plumbing
+so concrete agents only implement reasoning logic.
+
+```python
+class BaseAgent(ABC):
+    def __init__(self, name, description, port, system_prompt, skill_description):
+        self.bedrock = boto3.client("bedrock-runtime", region_name=region)
+        self.server = A2AServer(agent_card=card, task_handler=self._handle_task)
+
+    @abstractmethod
+    async def analyze(self, case_data, instruction) -> tuple[str, dict]:
+        """Each agent implements its reasoning here."""
+        ...
+
+    def _call_claude(self, prompt, max_tokens=2048) -> str:
+        """Bedrock Converse API — uses the agent's own system prompt."""
+
+    def _call_claude_as(self, prompt, system_prompt, max_tokens=512) -> str:
+        """Bedrock Converse API — custom system prompt for phase changes."""
+
+    def _stream_claude_as(self, prompt, system_prompt, max_tokens=400):
+        """Streaming generator via Bedrock converse_stream."""
+
+    def _parse_json_from_response(self, text) -> dict:
+        """Extract JSON from ```json blocks or raw braces."""
+```
+
+**What BaseAgent gives you for free:**
+- A2A server with all five endpoints
+- Agent Card generation and serving
+- LLM client initialization (Bedrock)
+- Message extraction (TextPart/DataPart from incoming Messages)
+- Response packaging (output → Artifact with TextPart + DataPart)
+- JSON parsing from LLM responses
+- HTTP server lifecycle (uvicorn)
+
+### 4.2 A2A Server
+
+Reusable FastAPI server implementing the A2A protocol. Agents don't
+touch HTTP directly — they provide a `task_handler` callback and the
+server handles:
+
+- Route registration (all five A2A endpoints)
+- Task creation and state management
+- SSE streaming with proper event serialization
+- Error handling (exceptions → TaskState.FAILED with error message)
+- In-memory task store (swap for Redis/DB in production)
+- CORS middleware
+
+### 4.3 A2A Client
+
+Async HTTP client used by the orchestrator. One instance per agent.
+
+```python
+client = A2AClient("http://localhost:8001")
+
+# Discovery
+card = await client.get_agent_card()
+
+# Blocking task
+task = await client.send_task(message, session_id="session-123")
+text = A2AClient.extract_text(task)
+data = A2AClient.extract_data(task)
+
+# Streaming task
+async for event in client.stream_task(message):
+    ...
+```
+
+### 4.4 Orchestrator
+
+The conductor. Holds one A2AClient per agent and sequences the
+adversarial process. Two modes:
+
+**Simple (3-step):**
+```
+1. POST case → Side A    → argument_a
+2. POST case + argument_a → Side B → argument_b
+3. POST case + both args  → Adjudicator → verdict
+```
+
+**Adversarial (8-step with interjections):**
+```
+1. Adjudicator opens proceedings
+2. Side A presents opening argument
+3. Adjudicator asks clarifying question
+4. Side B presents opening argument (responds to Side A)
+5. Adjudicator asks clarifying question
+6. Side A delivers rebuttal
+7. Side B delivers closing
+8. Adjudicator deliberates and delivers verdict
+```
+
+The orchestrator never calls the LLM directly. It only speaks A2A.
+
+---
+
+## 5. Data Flow
+
+### 5.1 Simple Mode
+
+```
+Orchestrator              Side A (:8001)        Side B (:8002)        Adjudicator (:8003)
+    │                         │                      │                      │
+    │── POST /tasks/send ────▶│                      │                      │
+    │   TextPart: "Present    │                      │                      │
+    │    your argument"       │                      │                      │
+    │   DataPart: {case}      │                      │                      │
+    │                         │──── Bedrock ────▶    │                      │
+    │                         │◀─── response ───     │                      │
+    │◀── Task(completed) ─────│                      │                      │
+    │   Artifact:             │                      │                      │
+    │     TextPart: argument  │                      │                      │
+    │     DataPart: {strength,│                      │                      │
+    │       evidence_cited}   │                      │                      │
+    │                         │                      │                      │
+    │── POST /tasks/send ────────────────────────────▶                      │
+    │   DataPart: {case,                              │                      │
+    │     argument_a}                                 │                      │
+    │                                                 │── Bedrock ──▶       │
+    │                                                 │◀── response ──      │
+    │◀── Task(completed) ─────────────────────────────│                      │
+    │                                                 │                      │
+    │── POST /tasks/send ──────────────────────────────────────────────────▶│
+    │   DataPart: {case,                                                    │
+    │     argument_a,                                                       │
+    │     argument_b}                                                       │
+    │                                                                       │
+    │◀── Task(completed) ──────────────────────────────────────────────────│
+    │   Artifact:                                                           │
+    │     TextPart: reasoning                                               │
+    │     DataPart: {verdict, confidence, gaps, ...}                        │
+```
+
+### 5.2 Adversarial Mode
+
+```
+Step  Agent        Phase              Receives                   Produces
+────  ───────────  ─────────────────  ─────────────────────────  ──────────────────────
+ 1    Adjudicator  opening            case                       "Proceedings opened..."
+ 2    Side A       opening argument   case                       argument + strength
+ 3    Adjudicator  interjection       case + argument_a          clarifying question
+ 4    Side B       opening argument   case + argument_a          argument + rebuttals
+ 5    Adjudicator  interjection       case + argument_b          clarifying question
+ 6    Side A       rebuttal           case + argument_b          rebuttal
+ 7    Side B       closing            case + rebuttal            closing statement
+ 8    Adjudicator  verdict            case + both arguments      structured verdict
+```
+
+Each step is a separate HTTP round-trip. The orchestrator accumulates
+context and passes it forward — agents never talk to each other directly.
+
+---
+
+## 6. LLM Integration
+
+### 6.1 Provider: AWS Bedrock
+
+All LLM calls go through AWS Bedrock's Converse API:
+
+- **No API key management** — uses the standard AWS credential chain
+- **Model flexibility** — swap models via the `BEDROCK_MODEL_ID` env var
+- **Streaming** — `converse_stream()` for word-by-word delivery
+- **Enterprise controls** — IAM policies, CloudTrail logging, VPC endpoints
+
+### 6.2 System Prompt Architecture
+
+Each agent has a primary system prompt defining its role, constraints,
+and output format. Agents also carry phase-specific prompts for different
+stages of the adversarial process:
+
+```
+Side A Agent
+  ├── PRIMARY_SYSTEM_PROMPT        → opening argument (structured JSON output)
+  ├── CROSS_EXAMINATION_PROMPT     → challenges to Side B's claims
+  └── REBUTTAL_PROMPT              → rebuttal to Side B's argument
+
+Side B Agent
+  ├── PRIMARY_SYSTEM_PROMPT        → opening argument (structured JSON output)
+  ├── CROSS_RESPONSE_PROMPT        → responses to Side A's challenges
+  └── CLOSING_PROMPT               → closing statement
+
+Adjudicator Agent
+  ├── PRIMARY_SYSTEM_PROMPT        → final verdict (structured JSON output)
+  ├── OPENING_PROMPT               → call proceedings to order
+  ├── INTERJECTION_PROMPT          → clarifying questions
+  └── CROSS_INTERJECT_PROMPT       → rulings during cross-examination
+
+Witness Agent
+  └── TESTIMONY_PROMPT             → testimony from documented record only
+```
+
+`_call_claude()` uses the agent's primary prompt.
+`_call_claude_as()` accepts a custom prompt for phase changes.
+
+### 6.3 Configuration
+
+| Env Variable      | Default                                       | Purpose                    |
+|-------------------|-----------------------------------------------|----------------------------|
+| `AWS_REGION`      | `us-east-1`                                   | Bedrock endpoint region    |
+| `BEDROCK_MODEL_ID`| `us.anthropic.claude-haiku-4-5-20251001-v1:0` | Model for all agents       |
+
+---
+
+## 7. Safety and Human-in-the-Loop
+
+The system produces recommendations, not decisions.
+
+```
+                    ┌──────────────┐
+                    │  Adversarial │
+                    │  AI System   │
+                    └──────┬───────┘
+                           │
+                    Verdict + Confidence
+                           │
+                    ┌──────▼───────┐
+                    │  Routing     │
+                    │  Logic       │
+                    └──┬───────┬───┘
+                       │       │
+            confidence │       │ confidence != HIGH
+            == HIGH    │       │ or NEEDS_HUMAN_REVIEW
+                       │       │
+                 ┌─────▼──┐  ┌─▼──────────┐
+                 │ Auto-  │  │  Human     │
+                 │ route  │  │  Review    │
+                 │ (still │  │  Queue     │
+                 │ needs  │  │            │
+                 │ human  │  │  REQUIRED  │
+                 │ sign-  │  │  before    │
+                 │ off)   │  │  action    │
+                 └────────┘  └────────────┘
+```
+
+Safety rails:
+- LOW confidence → automatically overridden to `NEEDS_HUMAN_REVIEW`
+- Malformed adjudicator output → forced `NEEDS_HUMAN_REVIEW`
+- Every verdict includes `gaps_in_evidence` so reviewers know what the AI couldn't resolve
+- Agents can only reference facts in the structured input — no external knowledge
+
+---
+
+## 8. Presentation Layer
+
+Three entry points with increasing richness:
+
+| Script              | UI          | Streaming    | Cross-Exam | Use Case                    |
+|---------------------|-------------|--------------|------------|-----------------------------|
+| `run_hearing.py`    | Plain text  | No           | No         | Quick test, CI pipelines    |
+| `hearing_demo.py`   | Rich terminal| Word-by-word| 8-step adversarial | Demos, walkthroughs |
+| `live_hearing.py`   | Rich terminal| Word-by-word| 3-round cross-exam | Full simulation     |
+
+All three use the same orchestrator and agents underneath. The presentation
+layer only controls how results are displayed — it never calls the LLM directly.
+
+---
+
+## 9. Testing Strategy
+
+| Layer          | Command                                          | Needs Agents | Needs LLM |
+|----------------|--------------------------------------------------|-------------|-----------|
+| Unit tests     | `pytest tests/ -k "not integration" -v`          | No          | No        |
+| Agent health   | `pytest tests/ -k "connectivity" -v`             | Yes         | No        |
+| End-to-end     | `pytest tests/ -v`                               | Yes         | Yes       |
+
+Unit tests validate:
+- A2A type serialization/deserialization round-trips
+- Domain model creation and validation
+- Server route registration
+- Task handler invocation and state transitions
+
+Integration tests validate:
+- Agent health endpoints respond
+- Agent Cards are served with correct capabilities
+- Full adversarial process produces a valid structured verdict
+
+---
+
+## 10. Extending the Pattern
+
+This architecture generalizes to any domain requiring balanced,
+multi-perspective analysis:
+
+| Domain               | Side A          | Side B          | Adjudicator        |
+|----------------------|-----------------|-----------------|--------------------|
+| Code review          | Author (defend) | Reviewer (critique) | Tech lead (decide) |
+| Risk assessment      | Proposer        | Red team        | Risk committee     |
+| Compliance check     | Business case   | Compliance officer | Legal reviewer   |
+| Debate simulation    | Pro             | Con             | Moderator          |
+| Security analysis    | Blue team       | Red team        | CISO               |
+| Contract negotiation | Buyer           | Seller          | Mediator           |
+
+To adapt:
+
+1. Define your domain models (replace the case/verdict structures)
+2. Write system prompts for each role
+3. Implement `analyze()` in each agent subclass
+4. Update the orchestrator's sequencing logic
+5. The A2A layer (`a2a/`), `BaseAgent`, and presentation layer remain unchanged
+
+---
+
+## 11. Project Structure
+
+```
+├── a2a/                          # Protocol layer (reusable across domains)
+│   ├── types.py                  #   A2A data models (Task, Message, Part, AgentCard, etc.)
+│   ├── server.py                 #   FastAPI A2A server (routes, SSE, task lifecycle)
+│   └── client.py                 #   Async HTTP client (send_task, stream_task, helpers)
+│
+├── agents/                       # Agent layer (domain-specific)
+│   ├── base_agent.py             #   Abstract base — Bedrock client, A2A wiring, helpers
+│   ├── models.py                 #   Domain models (case input, verdict output, result record)
+│   ├── side_a.py                 #   Side A agent (port 8001)
+│   ├── side_b.py                 #   Side B agent (port 8002)
+│   ├── adjudicator.py            #   Adjudicator agent (port 8003)
+│   └── witness.py                #   Witness agent (port 8004)
+│
+├── orchestrator/                 # Coordination layer
+│   └── hearing.py                #   Sequences agents, accumulates context, returns results
+│
+├── data/                         # Sample cases
+│
+├── tests/                        # Unit + integration tests
+│
+├── start_agents.py               # Launches all agents as parallel processes
+├── run_hearing.py                # Simple CLI runner
+├── hearing_demo.py               # Rich terminal — adversarial process with streaming
+├── live_hearing.py               # Rich terminal — full process with cross-examination
+├── requirements.txt
+└── .env                          # AWS_REGION, BEDROCK_MODEL_ID
+```
